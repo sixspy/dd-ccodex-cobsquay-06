@@ -15,7 +15,19 @@ def budget_for_lane(lane: str) -> float:
     return LANE_BUDGET.get(lane, DEFAULT_BUDGET)
 
 
-def kit_green_allowed(bps: float, budget: float, stable: bool) -> bool:
+def kit_green_allowed(
+    bps: float,
+    budget: float,
+    stable: bool,
+    parse_ok: bool | None = None,
+) -> bool:
+    """齐套绿门槛：线速稳、未越阈，且关联判帧不是越界拒解析。
+
+    parse_ok=False 表示这次采样关联的帧被判 COBS 码点越界（刀6），
+    齐套灯必须熄灭——线速再稳也不许把越档解析点成齐套。
+    """
+    if parse_ok is False:
+        return False
     if not stable:
         return False
     if bps <= 0:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from cobsquay import db
-from cobsquay.stuffing.slip import slip_decode
+from cobsquay.stuffing.verdict import classify_frame_hex
 
 
 class RefuseService:
@@ -29,31 +29,71 @@ class RefuseService:
         mapping = {
             "decode_fail": "拒收",
             "missing_end": "缺END",
+            "missing_leading_end": "缺起始END",
+            "missing_trailing_end": "缺结束END",
             "esc_truncated": "ESC半截",
+            "esc_bad_follow": "ESC非法",
+            "cobs_code_oob": "COBS越界",
+            "cobs_missing_zero": "COBS缺零界",
+            "cobs_truncated": "COBS截断",
+            "empty_cobs": "空COBS",
             "tail_garbage": "尾垃圾",
         }
         return mapping.get(code, "拒收")
 
+    def record_draft(
+        self,
+        conn,
+        *,
+        source: str,
+        frame_hex: str,
+        reason_code: str,
+        reason_text: str,
+    ) -> int:
+        """登记拒帧草稿（乙路径：越界码点只进这里）。
+
+        同一来源同一帧同一原因去重——越档风暴反复冲击时草稿廊
+        不重复长行，内存与库面都保持平稳。返回草稿行 id。
+        """
+        row = conn.execute(
+            """
+            SELECT id FROM refuse_frames
+            WHERE source = ? AND frame_hex = ? AND reason_code = ?
+            ORDER BY id LIMIT 1
+            """,
+            (source, frame_hex, reason_code),
+        ).fetchone()
+        if row:
+            return int(row["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO refuse_frames (source, frame_hex, reason_code, reason_text)
+            VALUES (?, ?, ?, ?)
+            """,
+            (source, frame_hex, reason_code, reason_text),
+        )
+        return int(cur.lastrowid)
+
     def ingest_probe(self, frame_hex: str, source: str = "manual") -> dict[str, Any]:
-        try:
-            frame = bytes.fromhex(frame_hex.replace(" ", ""))
-        except ValueError:
-            return self._store(source, frame_hex, "bad_hex", "十六进制非法")
-        _, slip_err = slip_decode(frame, require_boundaries=True)
-        if slip_err:
-            return self._store(source, frame_hex.replace(" ", ""), slip_err, f"SLIP 检失败: {slip_err}")
+        verdict = classify_frame_hex(frame_hex)
+        if not verdict.ok:
+            return self._store(
+                source,
+                frame_hex.replace(" ", ""),
+                verdict.reason_code or "decode_fail",
+                verdict.reason_text or "判帧未过",
+            )
         return {"ok": True, "accepted": False, "reason": None}
 
     def _store(self, source: str, frame_hex: str, code: str, text: str) -> dict[str, Any]:
         with db.transaction() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO refuse_frames (source, frame_hex, reason_code, reason_text)
-                VALUES (?, ?, ?, ?)
-                """,
-                (source, frame_hex, code, text),
+            rid = self.record_draft(
+                conn,
+                source=source,
+                frame_hex=frame_hex,
+                reason_code=code,
+                reason_text=text,
             )
-            rid = cur.lastrowid
         return {"ok": True, "refuse_id": rid, "reason_code": code, "reason_text": text}
 
     def summary(self) -> dict[str, Any]:

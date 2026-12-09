@@ -181,7 +181,7 @@
     template: `
     <section class="panel">
       <h2>填充帧沙箱</h2>
-      <p class="muted">在此试解 SLIP+COBS，不写正式吊次册；十五刀探测返回 pending。</p>
+      <p class="muted">在此试解 SLIP+COBS，不写正式吊次册；刀6 越界探测返回 guarded，其余刀位 pending。</p>
       <div class="sandbox-grid">
         <label>关联投喂
           <select v-model="feedId" @change="pickFeed(Number(feedId))">
@@ -324,7 +324,7 @@
     data() {
       return {
         board: { samples: [], aggregate: {} },
-        form: { berth_id: 1, bps: 110000, budget_bps: 128000 },
+        form: { berth_id: 1, bps: 110000, budget_bps: 128000, parse_reject: false },
         berths: [],
       };
     },
@@ -351,6 +351,7 @@
             berth_id: Number(this.form.berth_id),
             bps: Number(this.form.bps),
             budget_bps: Number(this.form.budget_bps),
+            parse_ok: this.form.parse_reject ? false : null,
           });
           this.$emit("toast", "已记录线速采样");
           await this.refresh();
@@ -362,7 +363,7 @@
     template: `
     <section class="panel">
       <h2>线速稳定板</h2>
-      <p class="muted">对比预算线速与实测，越阈不得标齐套绿。</p>
+      <p class="muted">对比预算线速与实测，越阈不得标齐套绿；越档判帧（刀6）同样熄灯。</p>
       <div class="stats">
         <div class="stat">均值 {{ Number(board.aggregate.avg_bps || 0).toFixed(0) }} bps</div>
         <div class="stat">峰值 {{ Number(board.aggregate.peak_bps || 0).toFixed(0) }} bps</div>
@@ -374,16 +375,18 @@
         </select>
         <input v-model="form.bps" type="number" placeholder="实测 bps" />
         <input v-model="form.budget_bps" type="number" placeholder="预算 bps" />
+        <label class="check"><input v-model="form.parse_reject" type="checkbox" /> 越档拒解析</label>
         <button class="primary" @click="sample">录入采样</button>
       </div>
       <table>
-        <thead><tr><th>泊位</th><th>实测</th><th>预算</th><th>稳定</th><th>齐套</th><th>时间</th></tr></thead>
+        <thead><tr><th>泊位</th><th>实测</th><th>预算</th><th>稳定</th><th>判帧</th><th>齐套</th><th>时间</th></tr></thead>
         <tbody>
           <tr v-for="s in board.samples" :key="s.id">
             <td>{{ s.berth_code }}</td>
             <td>{{ s.bps }}</td>
             <td>{{ s.budget_bps }}</td>
             <td>{{ s.stable_label }}</td>
+            <td><span v-if="s.parse_label" class="pill bad">{{ s.parse_label }}</span><span v-else class="muted">通过</span></td>
             <td><span :class="['pill', s.kit_green && s.stable ? 'ok' : 'warn']">{{ s.kit_label }}</span></td>
             <td>{{ s.sampled_at }}</td>
           </tr>

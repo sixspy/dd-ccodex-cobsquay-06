@@ -14,6 +14,7 @@ class SampleBody(BaseModel):
     berth_id: int
     bps: float
     budget_bps: float | None = None
+    parse_ok: bool | None = None
 
 
 @router.get("/board")
@@ -27,4 +28,5 @@ def sample(body: SampleBody, _user=Depends(require_user)):
         berth_id=body.berth_id,
         bps=body.bps,
         budget_bps=body.budget_bps,
+        parse_ok=body.parse_ok,
     )

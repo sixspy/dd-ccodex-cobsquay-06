@@ -23,7 +23,8 @@ def ensure_data_dir(path: str) -> None:
 def connect() -> sqlite3.Connection:
     path = db_path()
     ensure_data_dir(path)
-    conn = sqlite3.connect(path, check_same_thread=False)
+    # busy timeout：左右两路并发写时后者排队而非立刻 database is locked。
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -114,6 +115,7 @@ CREATE TABLE IF NOT EXISTS lineperf_samples (
     budget_bps REAL NOT NULL,
     stable INTEGER NOT NULL,
     kit_green INTEGER NOT NULL DEFAULT 0,
+    parse_ok INTEGER NOT NULL DEFAULT 1,
     sampled_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -124,7 +126,16 @@ CREATE TABLE IF NOT EXISTS hoist_audit (
     actor TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- 刀6 乙路径「一次写入」：同一投喂至多进册一行，并发双送也只能成一行。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_formal_feed ON formal_hoist_entries(feed_id);
 """
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
 
 
 def migrate(conn: sqlite3.Connection | None = None) -> None:
@@ -133,6 +144,8 @@ def migrate(conn: sqlite3.Connection | None = None) -> None:
         conn = connect()
     assert conn is not None
     conn.executescript(SCHEMA)
+    # 老库就地补列：线速采样的判帧结论位（刀6 齐套灯面同源）。
+    _ensure_column(conn, "lineperf_samples", "parse_ok", "parse_ok INTEGER NOT NULL DEFAULT 1")
     if own:
         conn.commit()
         conn.close()

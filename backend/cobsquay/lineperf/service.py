@@ -18,32 +18,39 @@ class LinePerfService:
         berth_id: int,
         bps: float,
         budget_bps: float | None = None,
+        parse_ok: bool | None = None,
+        conn=None,
     ) -> dict[str, Any]:
         berth = BerthService().get(berth_id)
         lane_budget = budget_for_lane(berth["lane"]) if berth else self.DEFAULT_BUDGET
         budget = budget_bps if budget_bps is not None else lane_budget
         stable = 1 if bps <= budget else 0
-        kit_green = 1 if kit_green_allowed(bps, budget, bool(stable)) else 0
-        with db.transaction() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO lineperf_samples (berth_id, bps, budget_bps, stable, kit_green)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (berth_id, bps, budget, stable, kit_green),
-            )
+        kit_green = 1 if kit_green_allowed(bps, budget, bool(stable), parse_ok) else 0
+        parse_flag = 1 if parse_ok is not False else 0
+        sql = """
+            INSERT INTO lineperf_samples (berth_id, bps, budget_bps, stable, kit_green, parse_ok)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """
+        args = (berth_id, bps, budget, stable, kit_green, parse_flag)
+        if conn is not None:
+            cur = conn.execute(sql, args)
             sid = cur.lastrowid
+        else:
+            with db.transaction() as tx:
+                cur = tx.execute(sql, args)
+                sid = cur.lastrowid
         return {
             "id": sid,
             "bps": bps,
             "budget_bps": budget,
             "stable": bool(stable),
             "kit_green": bool(kit_green),
+            "parse_ok": bool(parse_flag),
         }
 
     def board(self, berth_id: int | None = None) -> dict[str, Any]:
         q = """
-        SELECT s.id, s.bps, s.budget_bps, s.stable, s.kit_green, s.sampled_at,
+        SELECT s.id, s.bps, s.budget_bps, s.stable, s.kit_green, s.parse_ok, s.sampled_at,
                b.code AS berth_code, b.name AS berth_name
         FROM lineperf_samples s
         JOIN berths b ON b.id = s.berth_id
@@ -66,6 +73,7 @@ class LinePerfService:
         for s in samples:
             s["stable_label"] = stability_label(float(s["bps"]), float(s["budget_bps"]))
             s["kit_label"] = "齐套绿" if s["kit_green"] and s["stable"] else "未齐套"
+            s["parse_label"] = "" if s["parse_ok"] else "越界拒解析"
         return {
             "samples": samples,
             "aggregate": dict(agg) if agg else {},

@@ -16,5 +16,14 @@
     "payload_preview": "51434152474f313132",
     "stuffed_hex": "",
     "created_by": "quay01"
+  },
+  {
+    "id": 106,
+    "berth_id": 1,
+    "hoist_label": "QY-COBS-OOB-06",
+    "raw_hex": "51593036004c4f41443d34322e35005345513d30303036",
+    "payload_preview": "51593036004c4f41443d34322e35005345513d30303036",
+    "stuffed_hex": "c00551593036ff4c4f41443d34322e35095345513d3030303600c0",
+    "created_by": "quay01"
   }
 ]

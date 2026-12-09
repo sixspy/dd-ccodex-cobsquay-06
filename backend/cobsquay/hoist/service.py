@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from cobsquay import db
 from cobsquay.berth.service import BerthService
 from cobsquay.hoist.pipeline import build_stuffed_frame, parse_payload_input, verify_roundtrip
+from cobsquay.lineperf.budget_rules import budget_for_lane
+from cobsquay.lineperf.service import LinePerfService
+from cobsquay.refuse.service import RefuseService
 from cobsquay.stuffing.cobs import cobs_decode
 from cobsquay.stuffing.slip import slip_decode
+from cobsquay.stuffing.verdict import classify_frame
 
 
 class HoistService:
@@ -103,43 +108,96 @@ class HoistService:
             ).fetchone()
             if not ver:
                 return {"ok": False, "error": "version_unregistered"}
-            rt = verify_roundtrip(feed["stuffed_hex"])
-            if not rt.get("ok"):
+
+            # 刀6 同源判帧：距离码越界 → 解析立刻停住，正式册零增。
+            verdict = classify_frame(bytes.fromhex(feed["stuffed_hex"]))
+            if not verdict.ok:
+                return self._refuse(conn, feed=feed, verdict=verdict, actor=actor)
+
+            # 乙路径「一次写入」：该投喂已在册则不再长行。
+            existing = conn.execute(
+                "SELECT sequence_no FROM formal_hoist_entries WHERE feed_id = ?",
+                (feed_id,),
+            ).fetchone()
+            if existing:
+                return {
+                    "ok": False,
+                    "error": "already_committed",
+                    "sequence_no": int(existing["sequence_no"]),
+                }
+
+            seq = BerthService(conn).next_sequence(feed["berth_id"])
+            try:
                 conn.execute(
                     """
-                    INSERT INTO refuse_frames (source, frame_hex, reason_code, reason_text)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO formal_hoist_entries
+                    (feed_id, berth_id, hoist_label, sequence_no, payload_hex, frame_version_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        f"feed:{feed_id}",
-                        feed["stuffed_hex"],
-                        "decode_fail",
-                        str(rt.get("error")),
+                        feed_id,
+                        feed["berth_id"],
+                        feed["hoist_label"],
+                        seq,
+                        feed["raw_hex"],
+                        frame_version_id,
                     ),
                 )
-                return {"ok": False, "error": "frame_decode_fail", "refused": True}
-            seq = BerthService(conn).next_sequence(feed["berth_id"])
-            conn.execute(
-                """
-                INSERT INTO formal_hoist_entries
-                (feed_id, berth_id, hoist_label, sequence_no, payload_hex, frame_version_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    feed_id,
-                    feed["berth_id"],
-                    feed["hoist_label"],
-                    seq,
-                    feed["raw_hex"],
-                    frame_version_id,
-                ),
-            )
+            except sqlite3.IntegrityError:
+                # 左右两路并发：ux_formal_feed 截停同投喂双写；
+                # (berth_id, sequence_no) 截停同泊位序号撞车。
+                conn.rollback()
+                row = conn.execute(
+                    "SELECT sequence_no FROM formal_hoist_entries WHERE feed_id = ?",
+                    (feed_id,),
+                ).fetchone()
+                if row:
+                    return {
+                        "ok": False,
+                        "error": "already_committed",
+                        "sequence_no": int(row["sequence_no"]),
+                    }
+                return {"ok": False, "error": "sequence_conflict"}
             BerthService(conn).audit(
                 "formal_commit",
                 f"feed={feed_id} seq={seq} ver={ver['label']}",
                 actor,
             )
         return {"ok": True, "sequence_no": seq, "version": ver["label"]}
+
+    def _refuse(self, conn, *, feed, verdict, actor: str) -> dict[str, Any]:
+        """判拒帧的统一归宿：拒帧廊草稿 + 齐套灯熄灭，正式册零增。"""
+        source = f"feed:{feed['id']}"
+        refuse_id = RefuseService().record_draft(
+            conn,
+            source=source,
+            frame_hex=feed["stuffed_hex"],
+            reason_code=verdict.reason_code or "decode_fail",
+            reason_text=verdict.reason_text or "判帧未过",
+        )
+        # 齐套灯面同源：这次越档解析在线速稳定板上只许是未齐套。
+        berth = BerthService(conn).get(feed["berth_id"])
+        budget = budget_for_lane(berth["lane"]) if berth else LinePerfService.DEFAULT_BUDGET
+        LinePerfService().record_sample(
+            berth_id=feed["berth_id"],
+            bps=budget,
+            budget_bps=budget,
+            parse_ok=False,
+            conn=conn,
+        )
+        BerthService(conn).audit(
+            "formal_refuse",
+            f"feed={feed['id']} reason={verdict.reason_code} refuse={refuse_id}",
+            actor,
+        )
+        return {
+            "ok": False,
+            "error": verdict.reason_code or "frame_decode_fail",
+            "refused": True,
+            "refuse_id": refuse_id,
+            "oob": verdict.oob,
+            "verdict": verdict.as_dict(),
+        }
 
     def list_formal(self, berth_id: int | None = None) -> list[dict[str, Any]]:
         q = """
